@@ -22,5 +22,5 @@ VOLUME ["/downloads"]
 # Set default output directory to the volume
 ENV DEFAULT_OUTPUT_DIR="/downloads"
 
-# Set the entrypoint
-ENTRYPOINT ["/app/scripts/github-releases.sh"]
+# Set bash as the entrypoint to allow running any script
+ENTRYPOINT ["/bin/bash"]

@@ -1,97 +1,206 @@
-# GitHub .deb Fetcher
+# GitHub Aptly Tools
 
-A bash script that automatically downloads all `.deb` artifacts from GitHub project releases.
+A comprehensive collection of bash scripts for automating GitHub release downloads and Aptly repository management. This toolkit provides end-to-end automation for maintaining Debian/Ubuntu package repositories with packages sourced from GitHub releases.
 
-## Features
+## Tools Overview
 
-- Downloads all `.deb` files from GitHub releases
-- Supports both public and private repositories (with token)
-- Organizes downloads by release version
-- Handles rate limiting and API errors gracefully
-- Supports filtering by latest release or including prereleases
-- Colorized output with progress tracking
-- Skip already downloaded files
-- Version tracking to avoid re-downloading same releases
-- Comprehensive error handling and logging
+### 🔄 `github-releases.sh`
+Downloads `.deb` files from GitHub releases with intelligent version tracking and filtering.
+
+### 📦 `aptly-uploader.sh` 
+Uploads `.deb` packages to Aptly repositories via REST API with deduplication and error handling.
+
+### 🚀 `aptly-publisher.sh`
+Manages Aptly publication snapshots and updates with GPG signing support.
+
+### 🔧 `aptly-repo-manager.sh`
+Creates and manages Aptly repositories with automatic configuration.
+
+### 🤖 `github-aptly-automation.sh`
+Complete end-to-end automation orchestrating all tools for hands-off repository management.
 
 ## Requirements
 
 - `bash` (4.0+)
 - `curl`
-- `jq` (JSON processor)
+- `jq` (JSON processor)  
 - `ca-certificates` (for HTTPS)
+- Access to Aptly API server (for Aptly tools)
 
-## Usage
+## Quick Start
 
-### Basic Usage
+### 1. GitHub Release Downloader
 
 ```bash
-# Download all .deb files from a public repository
-./entrypoint.sh owner/repository
+# Download all .deb files from a repository
+./scripts/github-releases.sh microsoft/vscode
 
-# Download only from the latest release
-./entrypoint.sh --latest owner/repository
+# Download only latest release
+./scripts/github-releases.sh --latest --token $GITHUB_TOKEN microsoft/vscode
 
-# Include pre-releases
-./entrypoint.sh --prerelease owner/repository
-
-# Specify custom output directory
-./entrypoint.sh -o /path/to/downloads owner/repository
-
-# Use GitHub token for private repos or higher rate limits
-./entrypoint.sh -t ghp_xxxxxxxxxxxx owner/repository
-
-# Enable verbose output
-./entrypoint.sh --verbose owner/repository
+# Download with filtering
+./scripts/github-releases.sh --latest --output ./downloads --verbose microsoft/vscode
 ```
 
-### Command Line Options
-
-- `-o, --output DIR`: Output directory (default: `./downloads`)
-- `-t, --token TOKEN`: GitHub API token
-- `-l, --latest`: Download only from the latest release
-- `-p, --prerelease`: Include pre-releases
-- `-f, --force`: Force download even if version hasn't changed
-- `-v, --verbose`: Enable verbose output
-- `-h, --help`: Show help message
-
-### Environment Variables
-
-- `GITHUB_TOKEN`: GitHub API token (alternative to `--token` option)
-
-## Examples
+### 2. Aptly Package Upload
 
 ```bash
-# Download VS Code .deb files
-./entrypoint.sh microsoft/vscode
+# Upload packages to multiple repositories
+./scripts/aptly-uploader.sh -a https://aptly-api.example.com/api \
+  --repo ubuntu-jammy --repo debian-bookworm \
+  ./downloads/*.deb
 
-# Download from private repo with token
-export GITHUB_TOKEN="ghp_xxxxxxxxxxxx"
-./entrypoint.sh private-owner/private-repo
+# Force replace existing packages
+./scripts/aptly-uploader.sh --force-replace -a https://aptly-api.example.com/api \
+  --repo ubuntu-jammy ./downloads/*.deb
+```
 
-# Download only latest release to specific directory
-./entrypoint.sh --latest --output /tmp/debs microsoft/vscode
+### 3. Complete Automation
 
-# Download including prereleases with verbose output
-./entrypoint.sh --prerelease --verbose owner/repo
+```bash
+# Set up configuration file (see config.example.json)
+cp config.example.json config.json
 
-# Force download even if version hasn't changed
-./entrypoint.sh --latest --force owner/repo
+# Run full automation
+./scripts/github-aptly-automation.sh config.json
+```
+
+## Detailed Tool Documentation
+
+### github-releases.sh
+
+Downloads `.deb` files from GitHub releases with smart version tracking.
+
+**Usage:**
+```bash
+./scripts/github-releases.sh [OPTIONS] OWNER/REPO
+
+Options:
+  -o, --output DIR     Output directory (default: ./downloads)
+  -t, --token TOKEN    GitHub API token
+  -l, --latest         Download only latest release
+  -p, --prerelease     Include pre-releases  
+  -f, --force          Force download even if version unchanged
+  -v, --verbose        Enable verbose output
+  -h, --help          Show help message
+```
+
+**Examples:**
+```bash
+# Download all releases
+./scripts/github-releases.sh microsoft/vscode
+
+# Latest only with token
+./scripts/github-releases.sh --latest --token $GITHUB_TOKEN microsoft/vscode
+
+# Custom output directory
+./scripts/github-releases.sh -o /tmp/packages --latest derailed/k9s
+```
+
+### aptly-uploader.sh
+
+Uploads `.deb` packages to Aptly repositories via REST API.
+
+**Usage:**
+```bash
+./scripts/aptly-uploader.sh -a API_URL [OPTIONS] FILES...
+
+Options:
+  -a, --api URL           Aptly API base URL (required)
+  -r, --repo NAME         Target repository name (can be used multiple times)
+  -f, --force-replace     Force overwrite existing packages
+  -d, --dry-run          Show what would be uploaded without doing it
+  -v, --verbose          Enable verbose output
+  -h, --help            Show help message
+```
+
+**Examples:**
+```bash
+# Upload to single repository
+./scripts/aptly-uploader.sh -a https://aptly.example.com/api -r ubuntu-jammy *.deb
+
+# Upload to multiple repositories with force replace
+./scripts/aptly-uploader.sh -a https://aptly.example.com/api \
+  --force-replace -r ubuntu-jammy -r debian-bookworm *.deb
+
+# Dry run to test configuration
+./scripts/aptly-uploader.sh -a https://aptly.example.com/api -r ubuntu-jammy --dry-run *.deb
+```
+
+### aptly-publisher.sh
+
+Manages Aptly publication snapshots and updates.
+
+**Usage:**
+```bash  
+./scripts/aptly-publisher.sh -a API_URL [OPTIONS] PUBLICATION...
+
+Options:
+  -a, --api URL      Aptly API base URL (required)
+  -v, --verbose     Enable verbose output
+  -h, --help        Show help message
+```
+
+**Examples:**
+```bash
+# Refresh publications
+./scripts/aptly-publisher.sh -a https://aptly.example.com/api ubuntu/jammy debian/bookworm
+
+# Verbose output
+./scripts/aptly-publisher.sh -a https://aptly.example.com/api --verbose ubuntu/jammy
+```
+
+### github-aptly-automation.sh
+
+Complete end-to-end automation combining all tools.
+
+**Usage:**
+```bash
+./scripts/github-aptly-automation.sh [OPTIONS] CONFIG_FILE
+
+Options:
+  -v, --verbose     Enable verbose output
+  -f, --force       Force re-download and re-upload all packages
+  -h, --help        Show help message
+```
+
+**Configuration File (JSON):**
+```json
+{
+  "github_token": "ghp_xxxxxxxxxxxx",
+  "aptly_api_base": "https://aptly.example.com/api",
+  "publications": ["ubuntu/jammy", "debian/bookworm"],
+  "repositories": {
+    "microsoft/vscode": {
+      "filters": ["*.deb"],
+      "aptly_repos": ["ubuntu-jammy", "debian-bookworm"]
+    },
+    "derailed/k9s": {
+      "filters": ["*amd64*.deb", "*arm64*.deb"],  
+      "aptly_repos": ["ubuntu-jammy", "debian-bookworm"]
+    }
+  }
+}
 ```
 
 ## Docker Usage
 
-The project includes a Dockerfile for containerized usage:
+Run any of the tools in a containerized environment:
 
 ```bash
 # Build the container
-docker build -t github-deb-fetcher .
+docker build -t github-aptly-tools .
 
-# Run the container
-docker run --rm -v $(pwd)/downloads:/downloads github-deb-fetcher owner/repository
+# Run github-releases.sh
+docker run --rm -v $(pwd)/downloads:/downloads github-aptly-tools \
+  /app/scripts/github-releases.sh --latest microsoft/vscode
 
-# With environment variable for token
-docker run --rm -e GITHUB_TOKEN=ghp_xxx -v $(pwd)/downloads:/downloads github-deb-fetcher owner/repository
+# Run full automation
+docker run --rm -v $(pwd)/downloads:/downloads -v $(pwd)/config.json:/app/config.json \
+  github-aptly-tools /app/scripts/github-aptly-automation.sh /app/config.json
+
+# Interactive mode
+docker run --rm -it -v $(pwd):/workspace github-aptly-tools bash
 ```
 
 ## Output Structure
@@ -106,32 +215,16 @@ downloads/
 ├── v1.1.0/
 │   ├── package_1.1.0_amd64.deb
 │   └── package_1.1.0_arm64.deb
-├── latest/
-│   └── package_latest_amd64.deb
 └── .last_version_owner_repo  # Version tracking file
-
-## Version Tracking
-
-When using the `--latest` option, the script automatically tracks the last downloaded version to avoid unnecessary re-downloads:
-
-- **Automatic Skip**: If the latest version from the API matches the last downloaded version, the script will skip downloading and exit successfully
-- **Version File**: A `.last_version_<owner>_<repo>` file is created in the output directory to store the version information
-- **Force Override**: Use the `--force` flag to bypass version checking and force a re-download
-
-Example workflow:
-```bash
-# First run - downloads v1.2.3
-./entrypoint.sh --latest owner/repo
-
-# Second run - skips download (no new version)
-./entrypoint.sh --latest owner/repo
-# Output: "Already have the latest version (v1.2.3)"
-
-# Force re-download if needed
-./entrypoint.sh --latest --force owner/repo
 ```
 
-**Note**: Version tracking only works with the `--latest` flag. When downloading all releases, version tracking is disabled.
+## Automation Features
+
+- **Version Tracking**: Automatically skips processing if no new versions available
+- **Error Handling**: Continues processing other repositories even if one fails  
+- **Deduplication**: Avoids uploading duplicate packages unless forced
+- **Publication Optimization**: Only refreshes publications when new packages are uploaded
+- **Comprehensive Logging**: Detailed logs for debugging and monitoring
 
 ## API Rate Limits
 ```
