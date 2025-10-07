@@ -353,12 +353,11 @@ show_publication() {
     
     log_info "Showing details for publication: $prefix"
     
-    # URL encode the prefix
-    local encoded_prefix
-    encoded_prefix=$(printf '%s' "$prefix" | jq -sRr @uri)
+    # Use the prefix directly (Aptly API expects unencoded paths)
+    local publication_path="$prefix"
     
     local response
-    response=$(api_request "GET" "/publish/$encoded_prefix")
+    response=$(api_request "GET" "/publish/$publication_path")
     
     if [[ $? -ne 0 ]]; then
         return 1
@@ -594,12 +593,11 @@ update_publication() {
         data=$(echo "$data" | jq --arg passphrase "$PASSPHRASE" '.Signing.Passphrase = $passphrase')
     fi
     
-    # URL encode the prefix
-    local encoded_prefix
-    encoded_prefix=$(printf '%s' "$prefix" | jq -sRr @uri)
+    # Use the prefix directly (Aptly API expects unencoded paths)
+    local publication_path="$prefix"
     
     local response
-    response=$(api_request "PUT" "/publish/$encoded_prefix" "$data")
+    response=$(api_request "PUT" "/publish/$publication_path" "$data")
     
     if [[ $? -eq 0 ]]; then
         log_success "Updated publication: $prefix"
@@ -616,12 +614,11 @@ delete_publication() {
     
     log_info "Deleting publication: $prefix"
     
-    # URL encode the prefix
-    local encoded_prefix
-    encoded_prefix=$(printf '%s' "$prefix" | jq -sRr @uri)
+    # Use the prefix directly (Aptly API expects unencoded paths)
+    local publication_path="$prefix"
     
     local response
-    response=$(api_request "DELETE" "/publish/$encoded_prefix")
+    response=$(api_request "DELETE" "/publish/$publication_path")
     
     if [[ $? -eq 0 ]]; then
         log_success "Deleted publication: $prefix"
@@ -639,9 +636,8 @@ refresh_publication() {
     log_info "Refreshing publication '$publication_prefix'"
     log_info "This will regenerate package indices and metadata without changing sources"
     
-    # URL encode the prefix
-    local encoded_prefix
-    encoded_prefix=$(printf '%s' "$publication_prefix" | jq -sRr @uri)
+    # Use the prefix directly (Aptly API expects unencoded paths)
+    local publication_path="$publication_prefix"
     
     # Build the request data for publication update
     local data="{}"
@@ -666,7 +662,7 @@ refresh_publication() {
     
     # Make the API call to refresh the publication
     local response
-    response=$(api_request "PUT" "/publish/$encoded_prefix" "$data")
+    response=$(api_request "PUT" "/publish/$publication_path" "$data")
     
     if [[ $? -eq 0 ]]; then
         log_success "Successfully refreshed publication: $publication_prefix"
