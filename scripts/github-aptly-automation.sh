@@ -618,7 +618,7 @@ process_repository() {
     
     if [[ -n "$last_processed" && "$last_processed" == "$latest_version" ]]; then
         log_info "Version $latest_version already processed for $repo, skipping"
-        return 0
+        return 2
     fi
     
     log_info "New version detected: $last_processed -> $latest_version"
@@ -673,9 +673,17 @@ main() {
     local failed_repos=()
     
     for repo in "${!REPO_CONFIG[@]}"; do
-        if process_repository "$repo"; then
+        local exit_code=0
+        process_repository "$repo" || exit_code=$?
+        
+        if [[ $exit_code -eq 0 ]]; then
+            # Success - new version was processed and uploaded
             processed_any=true
+        elif [[ $exit_code -eq 2 ]]; then
+            # Success but skipped - no new version (don't set processed_any)
+            log_debug "Repository $repo was skipped (no new version)"
         else
+            # Failure
             failed_repos+=("$repo")
         fi
     done
