@@ -19,18 +19,18 @@ APTLY_TOKEN="${APTLY_TOKEN:-}"
 GITHUB_TOKEN="${GITHUB_TOKEN:-}"
 VERBOSE=false
 DRY_RUN=false
+FORCE_REPLACE=false
 STATE_FILE="./github-aptly-state.json"
 DOWNLOAD_DIR="./downloads"
 CLEANUP_DOWNLOADS=true
 PARALLEL_JOBS=3
+CONFIG_FILE=""
 
 # Script directory for finding other scripts
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-# Arrays for configuration
-declare -a GITHUB_REPOS=()
-declare -a ASSET_FILTERS=()
-declare -a APTLY_REPOS=()
+# Configuration storage (will be populated from config file)
+declare -A REPO_CONFIG=()
 declare -a PUBLICATIONS=()
 
 # Logging functions
@@ -59,7 +59,7 @@ log_debug() {
 # Usage information
 usage() {
     cat << EOF
-Usage: $0 [options]
+Usage: $0 [options] CONFIG_FILE
 
 This script automates the complete workflow from GitHub releases to Aptly publications:
 1. Checks for new releases in specified GitHub repositories
@@ -67,12 +67,23 @@ This script automates the complete workflow from GitHub releases to Aptly public
 3. Uploads .deb files to Aptly repositories  
 4. Refreshes specified publications
 
-Configuration Options:
-    --github-repo REPO     GitHub repository (owner/repo format, can be used multiple times)
-    --filter PATTERN       Asset filter pattern (e.g., "*.deb", can be used multiple times)
-    --aptly-repo REPO      Aptly repository name (can be used multiple times)
-    --publication PUB      Publication to refresh (can be used multiple times)
-    
+Arguments:
+    CONFIG_FILE            JSON configuration file specifying repositories to track
+
+Configuration File Format:
+    {
+        "aptly_api_base": "http://localhost:8080",
+        "github_token": "ghp_xxxxxxxxxxxx",
+        "publications": ["pub1", "pub2"],
+        "repositories": {
+            "owner/repo": {
+                "filters": ["*.deb", "*linux*"],
+                "repos": ["debian/trixie", "ubuntu/focal"]
+            }
+        }
+    }
+
+Options:
     --state-file FILE      State file to track processed versions (default: $STATE_FILE)
     --download-dir DIR     Download directory (default: $DOWNLOAD_DIR)
     --keep-downloads       Don't clean up downloaded files after processing
@@ -85,32 +96,21 @@ API Options:
 
 Control Options:
     -v, --verbose          Enable verbose output
+    -f, --force-replace    Force replace existing packages in repositories
     -n, --dry-run          Show what would be done without actually doing it
     -h, --help             Show this help message
 
 Examples:
-    # Monitor single repository, upload to single Aptly repo and refresh publication
-    $0 --github-repo microsoft/vscode --filter "*.deb" \\
-       --aptly-repo main-repo --publication ubuntu/focal \\
-       -a http://localhost:8080
+    # Basic usage with config file
+    $0 config.json -a http://localhost:8080
 
-    # Monitor multiple repositories with different filters
-    $0 --github-repo microsoft/vscode --filter "*.deb" \\
-       --github-repo docker/compose --filter "*linux-x86_64*" \\
-       --aptly-repo main-repo --aptly-repo contrib-repo \\
-       --publication ubuntu/focal --publication ubuntu/jammy \\
-       -a http://localhost:8080
-
-    # Using environment variables
+    # With environment variables and verbose output
     export APTLY_API_BASE="http://localhost:8080"
     export GITHUB_TOKEN="ghp_xxxxxxxxxxxx"
-    $0 --github-repo owner/repo --filter "*.deb" \\
-       --aptly-repo main --publication prod/focal
+    $0 config.json --verbose
 
     # Dry run to see what would be processed
-    $0 --dry-run --verbose \\
-       --github-repo owner/repo --filter "*.deb" \\
-       --aptly-repo main --publication prod/focal
+    $0 config.json --dry-run --verbose -a http://localhost:8080
 
 Environment Variables:
     APTLY_API_BASE         Aptly server base URL
@@ -128,22 +128,6 @@ EOF
 parse_arguments() {
     while [[ $# -gt 0 ]]; do
         case $1 in
-            --github-repo)
-                GITHUB_REPOS+=("$2")
-                shift 2
-                ;;
-            --filter)
-                ASSET_FILTERS+=("$2")
-                shift 2
-                ;;
-            --aptly-repo)
-                APTLY_REPOS+=("$2")
-                shift 2
-                ;;
-            --publication)
-                PUBLICATIONS+=("$2")
-                shift 2
-                ;;
             --state-file)
                 STATE_FILE="$2"
                 shift 2
@@ -180,6 +164,10 @@ parse_arguments() {
                 VERBOSE=true
                 shift
                 ;;
+            -f|--force-replace)
+                FORCE_REPLACE=true
+                shift
+                ;;
             -n|--dry-run)
                 DRY_RUN=true
                 shift
@@ -194,38 +182,112 @@ parse_arguments() {
                 exit 1
                 ;;
             *)
-                log_error "Unexpected argument: $1"
-                usage
-                exit 1
+                # First non-option argument should be the config file
+                if [[ -z "$CONFIG_FILE" ]]; then
+                    CONFIG_FILE="$1"
+                else
+                    log_error "Unexpected argument: $1"
+                    usage
+                    exit 1
+                fi
+                shift
                 ;;
         esac
     done
 }
 
+# Load and validate configuration from JSON file
+load_config() {
+    if [[ -z "$CONFIG_FILE" ]]; then
+        log_error "Configuration file must be specified"
+        usage
+        exit 1
+    fi
+
+    if [[ ! -f "$CONFIG_FILE" ]]; then
+        log_error "Configuration file not found: $CONFIG_FILE"
+        exit 1
+    fi
+
+    log_info "Loading configuration from $CONFIG_FILE"
+    
+    # Validate JSON syntax
+    if ! jq empty "$CONFIG_FILE" 2>/dev/null; then
+        log_error "Invalid JSON in configuration file: $CONFIG_FILE"
+        exit 1
+    fi
+
+    # Load aptly API base URL from config (can be overridden by environment or command line)
+    if [[ -z "$APTLY_API_BASE" ]] && jq -e '.aptly_api_base' "$CONFIG_FILE" >/dev/null 2>&1; then
+        APTLY_API_BASE=$(jq -r '.aptly_api_base' "$CONFIG_FILE")
+        log_debug "Loaded Aptly API base from config: $APTLY_API_BASE"
+    fi
+
+    # Load GitHub token from config (can be overridden by environment or command line)
+    if [[ -z "$GITHUB_TOKEN" ]] && jq -e '.github_token' "$CONFIG_FILE" >/dev/null 2>&1; then
+        GITHUB_TOKEN=$(jq -r '.github_token' "$CONFIG_FILE")
+        log_debug "Loaded GitHub token from config (${#GITHUB_TOKEN} characters)"
+    fi
+
+    # Load publications (optional)
+    if jq -e '.publications' "$CONFIG_FILE" >/dev/null 2>&1; then
+        while IFS= read -r pub; do
+            PUBLICATIONS+=("$pub")
+        done < <(jq -r '.publications[]?' "$CONFIG_FILE")
+    fi
+
+    # Load repository configurations
+    if ! jq -e '.repositories' "$CONFIG_FILE" >/dev/null 2>&1; then
+        log_error "Configuration file must contain 'repositories' section"
+        exit 1
+    fi
+
+    # Parse each repository configuration
+    while IFS= read -r repo; do
+        log_debug "Loading config for repository: $repo"
+        
+        # Get filters for this repo
+        local filters=()
+        while IFS= read -r filter; do
+            filters+=("$filter")
+        done < <(jq -r --arg repo "$repo" '.repositories[$repo].filters[]?' "$CONFIG_FILE")
+
+        # Get aptly repos for this repo (required)
+        local aptly_repos=()
+        if jq -e --arg repo "$repo" '.repositories[$repo].repos' "$CONFIG_FILE" >/dev/null 2>&1; then
+            while IFS= read -r aptly_repo; do
+                aptly_repos+=("$aptly_repo")
+            done < <(jq -r --arg repo "$repo" '.repositories[$repo].repos[]?' "$CONFIG_FILE")
+        fi
+
+        if [[ ${#filters[@]} -eq 0 ]]; then
+            log_error "Repository $repo must have at least one filter specified"
+            exit 1
+        fi
+
+        if [[ ${#aptly_repos[@]} -eq 0 ]]; then
+            log_error "Repository $repo must have 'repos' array specified with at least one Aptly repository"
+            exit 1
+        fi
+
+        # Store config in associative array (JSON format for easy parsing later)
+        REPO_CONFIG["$repo"]=$(jq -n --argjson filters "$(printf '%s\n' "${filters[@]}" | jq -R . | jq -s .)" \
+                                   --argjson repos "$(printf '%s\n' "${aptly_repos[@]}" | jq -R . | jq -s .)" \
+                                   '{filters: $filters, repos: $repos}')
+        
+        log_debug "Configured $repo: filters=${filters[*]}, aptly_repos=${aptly_repos[*]}"
+    done < <(jq -r '.repositories | keys[]' "$CONFIG_FILE")
+
+    if [[ ${#REPO_CONFIG[@]} -eq 0 ]]; then
+        log_error "No repositories configured"
+        exit 1
+    fi
+}
+
 # Validate configuration
 validate_config() {
-    if [[ ${#GITHUB_REPOS[@]} -eq 0 ]]; then
-        log_error "At least one GitHub repository must be specified with --github-repo"
-        exit 1
-    fi
-
-    if [[ ${#ASSET_FILTERS[@]} -eq 0 ]]; then
-        log_error "At least one asset filter must be specified with --filter"
-        exit 1
-    fi
-
-    if [[ ${#APTLY_REPOS[@]} -eq 0 ]]; then
-        log_error "At least one Aptly repository must be specified with --aptly-repo"
-        exit 1
-    fi
-
-    if [[ ${#PUBLICATIONS[@]} -eq 0 ]]; then
-        log_error "At least one publication must be specified with --publication"
-        exit 1
-    fi
-
     if [[ -z "$APTLY_API_BASE" ]]; then
-        log_error "Aptly API base URL is required. Use -a option or set APTLY_API_BASE environment variable."
+        log_error "Aptly API base URL is required. Specify in config file, use -a option, or set APTLY_API_BASE environment variable."
         exit 1
     fi
 
@@ -412,35 +474,41 @@ upload_to_aptly() {
     
     log_info "Found ${#deb_files[@]} .deb files to upload"
     
-    local success=true
+    # Upload to all repositories in a single call to enable proper noRemove handling
+    log_info "Uploading to Aptly repositories: ${aptly_repos[*]}"
     
+    local cmd_args=(-a "$APTLY_API_BASE")
+    
+    if [[ -n "$APTLY_TOKEN" ]]; then
+        cmd_args+=(--token "$APTLY_TOKEN")
+    fi
+    
+    if [[ "$VERBOSE" == "true" ]]; then
+        cmd_args+=(--verbose)
+    fi
+    
+    if [[ "$DRY_RUN" == "true" ]]; then
+        cmd_args+=(--dry-run)
+    fi
+    
+    if [[ "$FORCE_REPLACE" == "true" ]]; then
+        cmd_args+=(--force-replace)
+    fi
+    
+    # Add all repositories
     for aptly_repo in "${aptly_repos[@]}"; do
-        log_info "Uploading to Aptly repository: $aptly_repo"
-        
-        local cmd_args=(-a "$APTLY_API_BASE")
-        
-        if [[ -n "$APTLY_TOKEN" ]]; then
-            cmd_args+=(--token "$APTLY_TOKEN")
-        fi
-        
-        if [[ "$VERBOSE" == "true" ]]; then
-            cmd_args+=(--verbose)
-        fi
-        
-        if [[ "$DRY_RUN" == "true" ]]; then
-            cmd_args+=(--dry-run)
-        fi
-        
         cmd_args+=(--repo "$aptly_repo")
-        cmd_args+=("$download_dir")
-        
-        log_debug "Running: $SCRIPT_DIR/aptly-uploader.sh ${cmd_args[*]}"
-        
-        if ! "$SCRIPT_DIR/aptly-uploader.sh" "${cmd_args[@]}"; then
-            log_error "Failed to upload to Aptly repository: $aptly_repo"
-            success=false
-        fi
     done
+    
+    cmd_args+=("$download_dir")
+    
+    log_debug "Running: $SCRIPT_DIR/aptly-uploader.sh ${cmd_args[*]}"
+    
+    local success=true
+    if ! "$SCRIPT_DIR/aptly-uploader.sh" "${cmd_args[@]}"; then
+        log_error "Failed to upload to Aptly repositories: ${aptly_repos[*]}"
+        success=false
+    fi
     
     if [[ "$success" == "true" ]]; then
         log_success "Successfully uploaded to all Aptly repositories"
@@ -511,6 +579,28 @@ process_repository() {
     
     log_info "Processing repository: $repo"
     
+    # Get configuration for this repository
+    local repo_config="${REPO_CONFIG[$repo]}"
+    if [[ -z "$repo_config" ]]; then
+        log_error "No configuration found for repository: $repo"
+        return 1
+    fi
+    
+    # Parse filters and aptly repos from config
+    local filters=()
+    local aptly_repos=()
+    
+    while IFS= read -r filter; do
+        filters+=("$filter")
+    done < <(echo "$repo_config" | jq -r '.filters[]')
+    
+    while IFS= read -r aptly_repo; do
+        aptly_repos+=("$aptly_repo")
+    done < <(echo "$repo_config" | jq -r '.repos[]')
+    
+    log_debug "Repository $repo filters: ${filters[*]}"
+    log_debug "Repository $repo aptly repos: ${aptly_repos[*]}"
+    
     # Get latest version
     local latest_version
     latest_version=$(get_latest_version "$repo")
@@ -533,13 +623,13 @@ process_repository() {
     
     log_info "New version detected: $last_processed -> $latest_version"
     
-    # Download assets
+    # Download assets with repository-specific filters
     local download_dir
-    if download_dir=$(download_assets "$repo" "$latest_version" "${ASSET_FILTERS[@]}"); then
+    if download_dir=$(download_assets "$repo" "$latest_version" "${filters[@]}"); then
         log_success "Downloaded assets for $repo $latest_version"
         
-        # Upload to Aptly
-        if upload_to_aptly "$download_dir" "${APTLY_REPOS[@]}"; then
+        # Upload to repository-specific Aptly repos
+        if upload_to_aptly "$download_dir" "${aptly_repos[@]}"; then
             log_success "Uploaded $repo $latest_version to Aptly"
             
             # Save state - this records the successful processing
@@ -564,13 +654,14 @@ process_repository() {
 # Main function
 main() {
     parse_arguments "$@"
+    load_config
     validate_config
     load_state
     
     log_info "Starting GitHub to Aptly automation"
-    log_info "GitHub repositories: ${GITHUB_REPOS[*]}"
-    log_info "Asset filters: ${ASSET_FILTERS[*]}"
-    log_info "Aptly repositories: ${APTLY_REPOS[*]}"
+    log_info "Configuration file: $CONFIG_FILE"
+    log_info "GitHub repositories: ${!REPO_CONFIG[*]}"
+    log_info "Aptly API base: $APTLY_API_BASE"
     log_info "Publications: ${PUBLICATIONS[*]}"
     
     if [[ "$DRY_RUN" == "true" ]]; then
@@ -581,7 +672,7 @@ main() {
     local processed_any=false
     local failed_repos=()
     
-    for repo in "${GITHUB_REPOS[@]}"; do
+    for repo in "${!REPO_CONFIG[@]}"; do
         if process_repository "$repo"; then
             processed_any=true
         else
@@ -611,8 +702,9 @@ main() {
     cleanup_downloads
     
     # Final summary
-    local success_count=$((${#GITHUB_REPOS[@]} - ${#failed_repos[@]}))
-    log_success "Automation completed: $success_count/${#GITHUB_REPOS[@]} repositories processed successfully"
+    local total_repos=${#REPO_CONFIG[@]}
+    local success_count=$((total_repos - ${#failed_repos[@]}))
+    log_success "Automation completed: $success_count/$total_repos repositories processed successfully"
     
     # Show final state
     log_info "Final processed versions recorded in: $STATE_FILE"

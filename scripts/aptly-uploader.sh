@@ -18,6 +18,7 @@ APTLY_API_BASE="${APTLY_API_BASE:-}"
 APTLY_TOKEN="${APTLY_TOKEN:-}"
 VERBOSE=false
 DRY_RUN=false
+FORCE_REPLACE=false
 REPOSITORIES=()
 SEARCH_DIR=""
 
@@ -56,6 +57,7 @@ Options:
     -a, --api-base URL      Aptly server base URL (or set APTLY_API_BASE env var, /api path added automatically)
     -t, --token TOKEN       Aptly API token (optional, for authenticated instances)
     -r, --repo REPO         Repository name to add packages to (can be used multiple times)
+    -f, --force-replace     Force replace existing packages (adds forceReplace=1 parameter)
     -v, --verbose          Enable verbose output
     -n, --dry-run          Show what would be done without actually doing it
     -h, --help             Show this help message
@@ -90,6 +92,10 @@ parse_arguments() {
             -r|--repo)
                 REPOSITORIES+=("$2")
                 shift 2
+                ;;
+            -f|--force-replace)
+                FORCE_REPLACE=true
+                shift
                 ;;
             -v|--verbose)
                 VERBOSE=true
@@ -237,36 +243,83 @@ upload_deb_file() {
     
     if [[ "$DRY_RUN" == "true" ]]; then
         log_info "[DRY RUN] Would upload: $file_path"
-        echo '{"package_id": "dry-run-package-id", "name": "'"$filename"'"}'
+        echo "dry-run-upload/$filename"
         return 0
     fi
     
-    # Upload file using multipart form data
+    # Create unique upload directory name
+    local upload_dir="upload-$(date +%Y%m%d-%H%M%S)-$$"
+    
+    # Upload file to Aptly files area using standard API
     local response
-    response=$(api_request "POST" "/packages" "file=@$file_path" "multipart/form-data")
+    response=$(api_request "POST" "/files/$upload_dir" "file=@$file_path" "multipart/form-data")
     
     if [[ $? -eq 0 ]]; then
-        log_success "Uploaded: $filename"
-        echo "$response"
+        log_success "Uploaded: $filename to upload directory: $upload_dir"
+        # Return the file path as returned by Aptly API (should be upload_dir/filename)
+        local file_path_in_aptly
+        file_path_in_aptly=$(echo "$response" | jq -r '.[0] // empty')
+        if [[ -n "$file_path_in_aptly" ]]; then
+            echo "$file_path_in_aptly"
+            return 0
+        else
+            log_error "Could not extract file path from upload response: $response"
+            return 1
+        fi
     else
         log_error "Failed to upload: $filename"
         return 1
     fi
 }
 
-# Add package to repositories
+# Add package to repositories from upload directory
 add_to_repositories() {
-    local package_id="$1"
+    local file_path_in_aptly="$1"
     local package_name="$2"
     
+    local total_repos=${#REPOSITORIES[@]}
+    local repo_count=0
+    
     for repo in "${REPOSITORIES[@]}"; do
-        log_info "Adding $package_name to repository: $repo"
+        repo_count=$((repo_count + 1))
+        log_info "Adding $package_name to repository: $repo from file: $file_path_in_aptly ($repo_count/$total_repos)"
         
-        local data
-        data=$(printf '{"package_id": "%s", "repository": "%s"}' "$package_id" "$repo")
+        if [[ "$DRY_RUN" == "true" ]]; then
+            log_info "[DRY RUN] Would add file $file_path_in_aptly to repository: $repo"
+            continue
+        fi
+        
+        local upload_dir
+        upload_dir=$(dirname "$file_path_in_aptly")
+        
+        # Build query parameters
+        local query_params=""
+        local separator=""
+        
+        # Use noRemove=1 for all repositories except the last one
+        if [[ $repo_count -lt $total_repos ]]; then
+            query_params="${query_params}${separator}noRemove=1"
+            separator="&"
+            log_debug "Adding to $repo with noRemove=1 (repository $repo_count of $total_repos)"
+        else
+            log_debug "Adding to $repo without noRemove (final repository, will cleanup)"
+        fi
+        
+        # Add forceReplace=1 if force replace is enabled
+        if [[ "$FORCE_REPLACE" == "true" ]]; then
+            query_params="${query_params}${separator}forceReplace=1"
+            separator="&"
+            log_debug "Using forceReplace=1 to overwrite existing packages"
+        fi
+        
+        # Build endpoint with query parameters
+        local endpoint="/repos/$repo/file/$upload_dir"
+        if [[ -n "$query_params" ]]; then
+            endpoint="${endpoint}?${query_params}"
+        fi
         
         local response
-        response=$(api_request "POST" "/repositories/$repo/packages" "$data")
+        response=$(api_request "POST" "$endpoint" "")
         
         if [[ $? -eq 0 ]]; then
             log_success "Added $package_name to repository: $repo"
@@ -275,6 +328,9 @@ add_to_repositories() {
             return 1
         fi
     done
+    
+    log_debug "Upload directory cleaned up by Aptly after final repository addition"
+    return 0
 }
 
 # Delete package from Aptly API
@@ -310,6 +366,7 @@ delete_local_file() {
     
     if rm "$file_path"; then
         log_success "Deleted local file: $filename"
+        return 0
     else
         log_error "Failed to delete local file: $filename"
         return 1
@@ -333,36 +390,19 @@ process_deb_file() {
         return 1
     fi
     
-    # Extract package ID from response
-    local package_id
-    if [[ "$DRY_RUN" == "true" ]]; then
-        package_id="dry-run-package-id"
-    else
-        package_id=$(echo "$upload_response" | jq -r '.package_id // .id // empty')
-        if [[ -z "$package_id" || "$package_id" == "null" ]]; then
-            log_error "Could not extract package ID from upload response"
-            return 1
-        fi
-    fi
-    
-    # Add to repositories
-    if ! add_to_repositories "$package_id" "$filename"; then
-        log_error "Failed to add to repositories, cleaning up..."
-        delete_package_from_api "$package_id" "$filename"
+    # Add to repositories using upload info
+    if ! add_to_repositories "$upload_response" "$filename"; then
+        log_error "Failed to add to repositories"
         return 1
     fi
     
-    # Clean up: delete from API and local file
-    if ! delete_package_from_api "$package_id" "$filename"; then
-        log_warning "Package added to repositories but failed to delete from API"
-    fi
-    
+    # Try to delete local file, but don't fail if it can't be deleted
     if ! delete_local_file "$file_path"; then
-        log_warning "Package processed but failed to delete local file"
-        return 1
+        log_warning "Package processed successfully but failed to delete local file: $filename"
     fi
     
     log_success "Successfully processed: $filename"
+    return 0
 }
 
 # Main function
@@ -394,9 +434,9 @@ main() {
     
     for file in "${deb_files[@]}"; do
         if process_deb_file "$file"; then
-            ((success_count++))
+            success_count=$((success_count + 1))
         else
-            ((failure_count++))
+            failure_count=$((failure_count + 1))
         fi
     done
     

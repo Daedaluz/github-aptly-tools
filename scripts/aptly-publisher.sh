@@ -67,7 +67,7 @@ Create Options:
     --source-kind KIND     Source type: 'repo' or 'snapshot' [default: repo]
     --sources SOURCES      Comma-separated list of repository or snapshot names
     --prefix PREFIX        Publication prefix/endpoint name
-    --signing              Enable package signing
+    --no-signing           Disable package signing (enabled by default)
     --passphrase PHRASE    GPG passphrase for signing
 
 Update Options:
@@ -150,7 +150,7 @@ parse_arguments() {
     ARCHITECTURES="amd64"
     SOURCE_KIND="repo"
     SOURCES=""
-    SIGNING=false
+    SIGNING=true
     PASSPHRASE=""
     SNAPSHOTS=""
     SNAPSHOT_NAME=""
@@ -187,8 +187,8 @@ parse_arguments() {
                 PUBLICATION_PREFIX="$2"
                 shift 2
                 ;;
-            --signing)
-                SIGNING=true
+            --no-signing)
+                SIGNING=false
                 shift
                 ;;
             --passphrase)
