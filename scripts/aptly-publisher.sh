@@ -56,6 +56,7 @@ Commands:
     show <prefix>          Show details of a specific publication
     create                 Create a new publication from repository or snapshot
     update <prefix>        Update an existing publication with new snapshots
+    refresh <prefix>       Refresh publication (regenerate indices without changing sources)
     delete <prefix>        Delete a publication
     snapshot               Manage snapshots (list, create, show, delete)
 
@@ -103,6 +104,9 @@ Examples:
     $0 update ubuntu/focal -a http://localhost:8080 \\
         --snapshots myrepo-20241008 --force-overwrite
 
+    # Refresh publication (regenerate indices)
+    $0 refresh ubuntu/focal -a http://localhost:8080
+
     # Create snapshot from repository
     $0 snapshot -a http://localhost:8080 \\
         --name myrepo-20241007 --repo myrepo \\
@@ -130,7 +134,7 @@ parse_arguments() {
     shift
 
     case "$COMMAND" in
-        list|show|create|update|delete|snapshot)
+        list|show|create|update|refresh|delete|snapshot)
             ;;
         *)
             log_error "Unknown command: $COMMAND"
@@ -238,7 +242,7 @@ parse_arguments() {
                 ;;
             *)
                 # Handle positional arguments based on command
-                if [[ "$COMMAND" == "show" || "$COMMAND" == "update" || "$COMMAND" == "delete" ]]; then
+                if [[ "$COMMAND" == "show" || "$COMMAND" == "update" || "$COMMAND" == "refresh" || "$COMMAND" == "delete" ]]; then
                     if [[ -z "$PUBLICATION_PREFIX" ]]; then
                         PUBLICATION_PREFIX="$1"
                     else
@@ -628,6 +632,52 @@ delete_publication() {
     fi
 }
 
+# Refresh publication (regenerate indices)
+refresh_publication() {
+    local publication_prefix="$1"
+    
+    log_info "Refreshing publication '$publication_prefix'"
+    log_info "This will regenerate package indices and metadata without changing sources"
+    
+    # URL encode the prefix
+    local encoded_prefix
+    encoded_prefix=$(printf '%s' "$publication_prefix" | jq -sRr @uri)
+    
+    # Build the request data for publication update
+    local data="{}"
+    
+    # Add force overwrite if requested
+    if [[ "$FORCE_OVERWRITE" == "true" ]]; then
+        data=$(echo "$data" | jq '.ForceOverwrite = true')
+    fi
+    
+    # Add signing configuration
+    if [[ "$SIGNING" == "true" ]]; then
+        if [[ -n "$PASSPHRASE" ]]; then
+            data=$(echo "$data" | jq --arg passphrase "$PASSPHRASE" '.Signing = {Skip: false, Passphrase: $passphrase}')
+        else
+            data=$(echo "$data" | jq '.Signing = {Skip: false}')
+        fi
+    else
+        data=$(echo "$data" | jq '.Signing = {Skip: true}')
+    fi
+    
+    log_debug "Refresh data: $data"
+    
+    # Make the API call to refresh the publication
+    local response
+    response=$(api_request "PUT" "/publish/$encoded_prefix" "$data")
+    
+    if [[ $? -eq 0 ]]; then
+        log_success "Successfully refreshed publication: $publication_prefix"
+        log_info "Package indices and metadata have been regenerated"
+        return 0
+    else
+        log_error "Failed to refresh publication: $publication_prefix"
+        return 1
+    fi
+}
+
 # Handle snapshot subcommands
 handle_snapshot_command() {
     if [[ -n "$SNAPSHOT_NAME" && -n "$SNAPSHOT_REPO" ]]; then
@@ -679,6 +729,13 @@ main() {
                 exit 1
             fi
             update_publication "$PUBLICATION_PREFIX"
+            ;;
+        refresh)
+            if [[ -z "$PUBLICATION_PREFIX" ]]; then
+                log_error "Publication prefix is required for refresh command"
+                exit 1
+            fi
+            refresh_publication "$PUBLICATION_PREFIX"
             ;;
         delete)
             if [[ -z "$PUBLICATION_PREFIX" ]]; then
