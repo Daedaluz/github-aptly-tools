@@ -32,7 +32,7 @@ Commands:
 Options:
     -t, --token TOKEN       GitHub token for authentication
     -o, --output DIR        Output directory for downloads (default: $DEFAULT_OUTPUT_DIR)
-    -f, --filter PATTERN    Wildcard pattern to filter assets (e.g., "*.deb", "*.tar.gz")
+    -f, --filter PATTERN    Wildcard pattern to filter assets (can be used multiple times)
     -v, --verbose          Enable verbose output
     -p, --prerelease       Include pre-releases (for versions command)
     -h, --help             Show this help message
@@ -45,10 +45,12 @@ Examples:
     $0 latest microsoft/vscode
     $0 assets --version v1.85.0 microsoft/vscode
     $0 assets --latest microsoft/vscode
+    $0 assets --latest --filter "*.deb" --filter "*arm64*" owner/repo
     $0 download --version v1.85.0 microsoft/vscode
     $0 download --latest microsoft/vscode
     $0 download --latest --filter "*.deb" aptakube/aptakube
     $0 download --latest --filter "*.tar.gz" microsoft/vscode
+    $0 download --latest --filter "*.deb" --filter "*arm64*" owner/repo
 
 EOF
 }
@@ -195,6 +197,8 @@ cmd_latest() {
 cmd_assets() {
     local repository="$1"
     local version="$2"
+    shift 2
+    local filter_patterns=("$@")
     
     log_info "Fetching assets for $repository version $version..."
     
@@ -226,16 +230,57 @@ cmd_assets() {
         return 0
     fi
     
-    log_success "Assets for release $tag_name:"
+    if [[ ${#filter_patterns[@]} -gt 0 ]]; then
+        log_success "Assets for release $tag_name (filtered by: ${filter_patterns[*]}):"
+    else
+        log_success "Assets for release $tag_name:"
+    fi
+    
     echo
     printf "%-40s %-15s %s\n" "Asset Name" "Size" "Download URL"
     printf "%-40s %-15s %s\n" "$(printf '%*s' 40 '' | tr ' ' '-')" "$(printf '%*s' 15 '' | tr ' ' '-')" "$(printf '%*s' 50 '' | tr ' ' '-')"
     
-    echo "$release" | jq -r '.assets[] | "\(.name)\t\(.size)\t\(.browser_download_url)"' | while IFS=$'\t' read -r name size url; do
+    local filtered_count=0
+    local shown_count=0
+    
+    # Get assets into a temporary file to avoid subshell issues with counters
+    local temp_assets
+    temp_assets=$(mktemp)
+    echo "$release" | jq -r '.assets[] | "\(.name)\t\(.size)\t\(.browser_download_url)"' > "$temp_assets"
+    
+    while IFS=$'\t' read -r name size url; do
+        # Skip empty lines
+        [[ -z "$name" ]] && continue
+        
+        # Apply filters if specified
+        if [[ ${#filter_patterns[@]} -gt 0 ]]; then
+            local matches_filter=false
+            for pattern in "${filter_patterns[@]}"; do
+                if [[ "$name" == $pattern ]]; then
+                    matches_filter=true
+                    break
+                fi
+            done
+            
+            if [[ "$matches_filter" == "false" ]]; then
+                filtered_count=$((filtered_count + 1))
+                continue
+            fi
+        fi
+        
         local formatted_size
         formatted_size=$(numfmt --to=iec-i --suffix=B "$size" 2>/dev/null || echo "$size bytes")
         printf "%-40s %-15s %s\n" "$name" "$formatted_size" "$url"
-    done
+        shown_count=$((shown_count + 1))
+    done < "$temp_assets"
+    
+    rm -f "$temp_assets"
+    
+    # Show filtering summary
+    if [[ ${#filter_patterns[@]} -gt 0 ]]; then
+        echo
+        log_info "Showing $shown_count assets (filtered out $filtered_count by patterns: ${filter_patterns[*]})"
+    fi
 }
 
 # Download assets for a specific release
@@ -243,7 +288,8 @@ cmd_download() {
     local repository="$1"
     local version="$2"
     local output_dir="${3:-$DEFAULT_OUTPUT_DIR}"
-    local filter_pattern="${4:-}"
+    shift 3
+    local filter_patterns=("$@")
     
     # Create output directory
     mkdir -p "$output_dir"
@@ -270,8 +316,8 @@ cmd_download() {
     local tag_name
     tag_name=$(echo "$release" | jq -r '.tag_name')
     
-    if [[ -n "$filter_pattern" ]]; then
-        log_info "Downloading assets for release $tag_name (filter: $filter_pattern)..."
+    if [[ ${#filter_patterns[@]} -gt 0 ]]; then
+        log_info "Downloading assets for release $tag_name (filters: ${filter_patterns[*]})..."
     else
         log_info "Downloading assets for release $tag_name..."
     fi
@@ -311,15 +357,22 @@ cmd_download() {
         # Skip empty lines
         [[ -z "$name" ]] && continue
         
-        # Apply filter if specified
-        if [[ -n "$filter_pattern" ]]; then
-            # Convert shell glob pattern to bash pattern matching
-            if [[ ! "$name" == $filter_pattern ]]; then
-                log_verbose "Skipping $name (doesn't match filter: $filter_pattern)"
+        # Apply filters if specified
+        if [[ ${#filter_patterns[@]} -gt 0 ]]; then
+            local matches_filter=false
+            for pattern in "${filter_patterns[@]}"; do
+                if [[ "$name" == $pattern ]]; then
+                    matches_filter=true
+                    log_verbose "Asset $name matches filter: $pattern"
+                    break
+                fi
+            done
+            
+            if [[ "$matches_filter" == "false" ]]; then
+                log_verbose "Skipping $name (doesn't match any filter: ${filter_patterns[*]})"
                 filtered_count=$((filtered_count + 1))
                 continue
             fi
-            log_verbose "Asset $name matches filter: $filter_pattern"
         fi
         
         local file_path="$version_dir/$name"
@@ -354,8 +407,8 @@ cmd_download() {
     # Summary
     log_success "Download completed. Files saved to: $version_dir"
     log_info "Summary: $downloaded_count downloaded, $skipped_count skipped (already exist), $failed_count failed"
-    if [[ -n "$filter_pattern" ]]; then
-        log_info "Filter applied: $filtered_count assets filtered out by pattern '$filter_pattern'"
+    if [[ ${#filter_patterns[@]} -gt 0 ]]; then
+        log_info "Filters applied: $filtered_count assets filtered out by patterns '${filter_patterns[*]}'"
     fi
     
     # Return success if at least one file was processed successfully (downloaded or skipped)
@@ -363,7 +416,7 @@ cmd_download() {
         return 0
     elif [[ "$filtered_count" -gt 0 ]] && [[ "$failed_count" -eq 0 ]]; then
         # All files were filtered out but no failures - this is ok
-        log_info "No assets matched the filter pattern, but operation completed successfully"
+        log_info "No assets matched the filter patterns, but operation completed successfully"
         return 0
     else
         # No files processed and some failures occurred
@@ -379,7 +432,7 @@ parse_args() {
     local output_dir="$DEFAULT_OUTPUT_DIR"
     local include_prerelease=false
     local use_latest=false
-    local filter_pattern=""
+    local filter_patterns=()
     
     while [[ $# -gt 0 ]]; do
         case $1 in
@@ -396,7 +449,7 @@ parse_args() {
                 shift 2
                 ;;
             -f|--filter)
-                filter_pattern="$2"
+                filter_patterns+=("$2")
                 shift 2
                 ;;
             -v|--verbose)
@@ -472,7 +525,7 @@ parse_args() {
                 usage
                 exit 1
             fi
-            cmd_assets "$repository" "$version"
+            cmd_assets "$repository" "$version" "${filter_patterns[@]}"
             ;;
         download)
             if [[ "$use_latest" == "true" ]]; then
@@ -482,7 +535,7 @@ parse_args() {
                 usage
                 exit 1
             fi
-            cmd_download "$repository" "$version" "$output_dir" "$filter_pattern"
+            cmd_download "$repository" "$version" "$output_dir" "${filter_patterns[@]}"
             ;;
         *)
             log_error "Unknown command: $command"
