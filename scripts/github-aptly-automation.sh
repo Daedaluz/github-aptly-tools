@@ -353,35 +353,36 @@ download_assets() {
     
     local success=true
     
+    # Build command args for download with all filters
+    local cmd_args=("download")
+    cmd_args+=(--version "$version")
+    cmd_args+=(--output "$repo_download_dir")
+    
+    # Add all filters to the command
     for filter in "${filters[@]}"; do
-        log_debug "Downloading with filter: $filter"
-        
-        local cmd_args=("download")
-        cmd_args+=(--version "$version")
-        cmd_args+=(--output "$repo_download_dir")
         cmd_args+=(--filter "$filter")
-        
-        if [[ -n "$GITHUB_TOKEN" ]]; then
-            cmd_args+=(--token "$GITHUB_TOKEN")
-        fi
-        
-        if [[ "$VERBOSE" == "true" ]]; then
-            cmd_args+=(--verbose)
-        fi
-        
-        cmd_args+=("$repo")
-        
-        log_debug "Running: $SCRIPT_DIR/github-releases.sh ${cmd_args[*]}"
-        
-        if [[ "$DRY_RUN" == "true" ]]; then
-            log_info "[DRY RUN] Would download: $repo $version with filter $filter"
-        else
-            if ! "$SCRIPT_DIR/github-releases.sh" "${cmd_args[@]}"; then
-                log_error "Failed to download assets for $repo $version with filter $filter"
-                success=false
-            fi
-        fi
     done
+    
+    if [[ -n "$GITHUB_TOKEN" ]]; then
+        cmd_args+=(--token "$GITHUB_TOKEN")
+    fi
+    
+    if [[ "$VERBOSE" == "true" ]]; then
+        cmd_args+=(--verbose)
+    fi
+    
+    cmd_args+=("$repo")
+    
+    log_debug "Running: $SCRIPT_DIR/github-releases.sh ${cmd_args[*]}"
+    
+    if [[ "$DRY_RUN" == "true" ]]; then
+        log_info "[DRY RUN] Would download: $repo $version with filters ${filters[*]}"
+    else
+        if ! "$SCRIPT_DIR/github-releases.sh" "${cmd_args[@]}"; then
+            log_error "Failed to download assets for $repo $version with filters ${filters[*]}"
+            success=false
+        fi
+    fi
     
     if [[ "$success" == "true" ]]; then
         echo "$repo_download_dir"
